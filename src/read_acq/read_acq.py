@@ -437,7 +437,18 @@ def _read_head(reader: _Reader) -> list[str]:
     size = _HEAD_READ_SIZE
     while (end := _head_end(reader.peek(size), reader.eof)) is None:
         size *= 2
-    return io.TextIOWrapper(io.BytesIO(reader.ahead[:end])).readlines()
+    try:
+        return io.TextIOWrapper(io.BytesIO(reader.ahead[:end])).readlines()
+    except UnicodeDecodeError as exc:
+        raise ACQLineError("Invalid text in the ACQ header or first entry") from exc
+
+
+def _entry_text(line: bytes) -> str:
+    """Report invalid entry bytes through the normal bad-line handling."""
+    try:
+        return line.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ACQLineError(f"Non-ASCII byte at offset {exc.start} in line") from exc
 
 
 def _first_entry(fl: BinaryIO, fastspec: bool) -> tuple[DataEntry, int] | None:
@@ -448,7 +459,7 @@ def _first_entry(fl: BinaryIO, fastspec: bool) -> tuple[DataEntry, int] | None:
     """
     for line in fl:
         if line.startswith(b"#"):
-            cline = CommentLine.read(line.decode("ascii"), fastspec=fastspec)
+            cline = CommentLine.read(_entry_text(line), fastspec=fastspec)
             if cline.swpos == 0:
                 break
     else:
@@ -461,7 +472,7 @@ def _first_entry(fl: BinaryIO, fastspec: bool) -> tuple[DataEntry, int] | None:
         # The file ends straight after the first swpos=0 comment line.
         return None
 
-    return DataEntry(comment=cline, data=DataLine.read(line.decode("ascii"))), offset
+    return DataEntry(comment=cline, data=DataLine.read(_entry_text(line))), offset
 
 
 def _complete_cycles(
@@ -518,7 +529,7 @@ def _iter_decoded_entries(
             return
 
         try:
-            cline = CommentLine.read(line.decode("ascii"), fastspec=fastspec)
+            cline = CommentLine.read(_entry_text(line), fastspec=fastspec)
         except ACQError as e:
             warnings.warn(str(e), stacklevel=1)
             yield None
@@ -526,7 +537,7 @@ def _iter_decoded_entries(
 
         offset = fl.tell()
         try:
-            data = DataLine.read(next(fl).decode("ascii"))
+            data = DataLine.read(_entry_text(next(fl)))
             data = DataEntry(comment=cline, data=data)
         except StopIteration:
             # We reached the end of the file.
@@ -721,20 +732,21 @@ def _next_entry(
     comment line. Returns None at the end of the file, and raises ACQLineError if the
     entry is bad.
     """
-    if head is not None:
+    # Fall back to reading the full line so a bad prefix still advances the reader.
+    if head is not None and head[0].isascii():
         front, spec_start = head
         dline = DataLine.read(f"{front.decode('ascii')} spectrum ", read_spectrum=False)
         if _skip_spectrum(reader, spec_start, cline.nspec):
             return DataEntry(comment=cline, data=dline)
 
-    # The data line is not the expected length: read all of it.
+    # The fast path could not use this data line: read all of it.
     reader.skip(len(comment))
     line = reader.readline()
     reader.skip(len(line))
     if not line:
         # We reached the end of the file.
         return None
-    return _read_entry(cline, line.decode("ascii"))
+    return _read_entry(cline, _entry_text(line))
 
 
 def _iter_entries_without_spectra(
@@ -742,7 +754,8 @@ def _iter_entries_without_spectra(
 ) -> Iterator[tuple[DataEntry, int] | None]:
     """Yield the entries of an ACQ file, and their offsets, without their spectra.
 
-    This yields the same entries, offsets and warnings as :func:`_iter_cycles` reads
+    Except for corruption inside skipped spectra, this yields the same entries,
+    offsets and warnings as :func:`_iter_cycles` reads
     (from :func:`_first_entry` and :func:`_iter_decoded_entries`), but with no
     spectra, reading only the head of each entry wherever possible (see
     :func:`_skip_spectrum`). If an entry does not have the expected form, we fall back
@@ -763,7 +776,7 @@ def _iter_entries_without_spectra(
             continue
 
         comment, head = _entry_head(reader)
-        cline = CommentLine.read(comment.decode("ascii"), fastspec=fastspec)
+        cline = CommentLine.read(_entry_text(comment), fastspec=fastspec)
         if cline.swpos == 0:
             break
 
@@ -793,7 +806,7 @@ def _iter_entries_without_spectra(
             return
 
         try:
-            cline = CommentLine.read(comment.decode("ascii"), fastspec=fastspec)
+            cline = CommentLine.read(_entry_text(comment), fastspec=fastspec)
         except ACQError as e:
             # As in decode_file, skip just this line, and try the next as a comment.
             warnings.warn(str(e), stacklevel=1)
@@ -895,9 +908,9 @@ def read_metadata(fname: str | Path) -> tuple[dict, dict[str, np.ndarray]]:
 
     This gives the same metadata and ancillary data as :func:`decode_file` (i.e.
     ``anc.meta`` and ``anc.data`` of the :class:`Ancillary` it returns), including
-    dropping incomplete or bad cycles in the same way. However, it neither decodes
-    nor reads the spectra: it seeks over them, so it is much faster, and reads only a
-    small fraction of the file.
+    dropping incomplete cycles. It seeks past spectra of the expected length
+    without validating their contents. For example, a non-ASCII byte inside such a
+    spectrum is only detected by :func:`decode_file`.
 
     Parameters
     ----------

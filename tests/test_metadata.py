@@ -386,6 +386,41 @@ def test_matches_decode_file_synthetic(modifier, clean_file: Path, tmp_path: Pat
     _assert_matches_decode_file(path)
 
 
+@pytest.mark.parametrize(("line", "pos"), [(0, 2), (1, 5), (1, -2)])
+def test_non_ascii_entry(clean_file, tmp_path, line, pos):
+    header, entries = _split(clean_file)
+    text = entries[7][line]
+    entries[7][line] = text[:pos] + "\xff" + text[pos + 1 :]
+    path = tmp_path / "non_ascii.acq"
+    path.write_bytes(_join(header, entries).encode("latin1"))
+
+    (_, _, anc), issues = _recording_warnings(decode_file, path, False)
+    assert any("Non-ASCII" in message for _, message in issues)
+    assert anc.data["times"].shape == (5, 3)
+    assert anc.data["times"][2, 0] == b"2016:080:01:03:00"
+
+    (_, metadata), meta_issues = _recording_warnings(read_metadata, path)
+    if pos == -2:
+        # The metadata reader seeks past the spectrum without validating it.
+        assert not meta_issues
+        assert metadata["times"].shape == (6, 3)
+    else:
+        assert meta_issues == issues
+        np.testing.assert_array_equal(metadata["times"], anc.data["times"])
+
+
+@pytest.mark.parametrize("line", [0, 1])
+def test_non_ascii_first_entry(clean_file, tmp_path, line):
+    header, entries = _split(clean_file)
+    text = entries[0][line]
+    entries[0][line] = text[:-2] + "\xff\n"
+    path = tmp_path / "non_ascii_first.acq"
+    path.write_bytes(_join(header, entries).encode("latin1"))
+
+    with pytest.raises(ACQError):
+        decode_file(path, progress=False)
+
+
 def test_expected_cycles(clean_file: Path, tmp_path: Path):
     """Check the number of cycles directly, not just agreement with decode_file."""
     _, ancillary = read_metadata(clean_file)
